@@ -37,11 +37,14 @@ def sync_device(device: torch.device):
 
 def main():
     parser = argparse.ArgumentParser(description='Mortal-Policy 端到端冒烟测试')
+    parser.add_argument('--arch', default='hybrid_transformer', choices=['hybrid_transformer', 'resnet'], help='主干架构（默认 hybrid_transformer）')
     parser.add_argument('--device', default='auto', help='auto / cuda:0 / mps / cpu')
     parser.add_argument('--games', type=int, default=8, help='自博弈测试局数（4 的倍数，默认 8）')
-    parser.add_argument('--blocks', type=int, default=4, help='轻量测试块数（默认 4）')
+    parser.add_argument('--blocks', type=int, default=2, help='轻量测试卷积块数（默认 2）')
+    parser.add_argument('--tf-layers', type=int, default=2, help='轻量测试 Transformer 层数（默认 2）')
+    parser.add_argument('--heads', type=int, default=4, help='轻量测试注意力头数（默认 4）')
     parser.add_argument('--channels', type=int, default=64, help='轻量测试通道数（默认 64）')
-    parser.add_argument('--bench-target', action='store_true', help='额外测一次 b16c256 batch=128 单步耗时与显存')
+    parser.add_argument('--bench-target', action='store_true', help='额外测一次 256 维目标规格 batch=128 单步耗时与显存')
     args = parser.parse_args()
 
     device = detect_device(args.device)
@@ -69,8 +72,12 @@ enable_cudnn_benchmark = false
 state_file = '{ckpt_file_posix}'
 
 [resnet]
+arch = '{args.arch}'
 conv_channels = {args.channels}
 num_blocks = {args.blocks}
+num_tf_layers = {args.tf_layers}
+num_heads = {args.heads}
+dropout = 0.0
 
 [baseline.test]
 device = '{device}'
@@ -103,17 +110,18 @@ num_layers = 2
         from libriichi.dataset import Grp
         from libriichi.mjai import Bot
         from libriichi.stat import Stat
-        from model import Brain, CategoricalPolicy, GRP
+        from model import build_model, GRP
         from player import TestPlayer
 
-        print(f'[1/6] Env OK | device={device} | amp={use_amp} | v4 obs={obs_shape(4)} | oracle={oracle_obs_shape(4)} | actions={ACTION_SPACE} | grp={GRP_SIZE}')
+        print(f'[1/6] Env OK | arch={args.arch} | device={device} | amp={use_amp} | v4 obs={obs_shape(4)} | actions={ACTION_SPACE}')
 
         # Verify TestPlayer gracefully skips missing baseline
         tp = TestPlayer()
         assert tp.baseline_engine is None, 'TestPlayer should disable itself when baseline path is empty'
 
-        brain = Brain(version=4, conv_channels=args.channels, num_blocks=args.blocks, Norm='GN').eval()
-        policy = CategoricalPolicy().eval()
+        brain, policy = build_model(config)
+        brain.eval()
+        policy.eval()
 
         # 2. 1v3 self-play
         seed_count = max(1, args.games // 4)
@@ -173,8 +181,9 @@ num_layers = 2
         advantage = torch.as_tensor([s[3] for s in samples], dtype=torch.float32, device=device)
         assert masks[range(len(samples)), actions].all()
 
-        brain_tr = Brain(version=4, conv_channels=args.channels, num_blocks=args.blocks, Norm='GN').to(device).train()
-        pol_tr = CategoricalPolicy().to(device).train()
+        brain_tr, pol_tr = build_model(config)
+        brain_tr = brain_tr.to(device).train()
+        pol_tr = pol_tr.to(device).train()
         opt = optim.AdamW(list(brain_tr.parameters()) + list(pol_tr.parameters()), lr=1e-4)
         scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
 
@@ -220,8 +229,9 @@ num_layers = 2
         }
         atomic_torch_save(state, ckpt_file)
         loaded = torch.load(ckpt_file, weights_only=False, map_location='cpu')
-        brain_eval = Brain(version=4, conv_channels=args.channels, num_blocks=args.blocks, Norm='GN').eval()
-        pol_eval = CategoricalPolicy().eval()
+        brain_eval, pol_eval = build_model(loaded['config'])
+        brain_eval.eval()
+        pol_eval.eval()
         brain_eval.load_state_dict(loaded['mortal'])
         pol_eval.load_state_dict(loaded.get('policy_net', loaded.get('current_dqn')))
         print(f'[5/6] Checkpoint Save/Reload OK | keys={sorted(loaded.keys())}')
@@ -235,9 +245,19 @@ num_layers = 2
         print(f'[6/6] MJAI Bot OK | resp={resp[:100]}...')
 
         if args.bench_target:
-            print('\n--- Benchmark b16c256 (batch=128) ---')
-            b_t = Brain(version=4, conv_channels=256, num_blocks=16, Norm='GN').to(device).train()
-            p_t = CategoricalPolicy().to(device).train()
+            target_cfg = {
+                'control': {'version': 4},
+                'resnet': (
+                    {'arch': 'hybrid_transformer', 'conv_channels': 256, 'num_blocks': 8, 'num_tf_layers': 4, 'num_heads': 8, 'dropout': 0.0}
+                    if args.arch == 'hybrid_transformer'
+                    else {'arch': 'resnet', 'conv_channels': 256, 'num_blocks': 16}
+                ),
+            }
+            b_t, p_t = build_model(target_cfg)
+            n_params = sum(p.numel() for p in b_t.parameters()) + sum(p.numel() for p in p_t.parameters())
+            print(f'\n--- Benchmark {args.arch} target (params={n_params/1e6:.2f}M, batch=128) ---')
+            b_t = b_t.to(device).train()
+            p_t = p_t.to(device).train()
             o_t = optim.AdamW(list(b_t.parameters()) + list(p_t.parameters()), lr=3e-4)
             s_t = torch.amp.GradScaler(device.type, enabled=use_amp)
             obs_b = obs.repeat(2, 1, 1)[:128]

@@ -7,7 +7,7 @@ import numpy as np
 import time
 import gc
 from os import path
-from model import Brain, CategoricalPolicy
+from model import build_model
 from player import TrainPlayer
 from common import send_msg, recv_msg
 from config import config
@@ -15,12 +15,9 @@ from config import config
 def main():
     remote = (config['online']['remote']['host'], config['online']['remote']['port'])
     device = torch.device(config['control']['device'])
-    version = config['control']['version']
-    num_blocks = config['resnet']['num_blocks']
-    conv_channels = config['resnet']['conv_channels']
-
-    mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").to(device).eval()
-    dqn = CategoricalPolicy().to(device).eval()
+    mortal, dqn = build_model(config)
+    mortal = mortal.to(device).eval()
+    dqn = dqn.to(device).eval()
     if config['online']['enable_compile']:
         mortal.compile()
         dqn.compile()

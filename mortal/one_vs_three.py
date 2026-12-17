@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import secrets
 import os
-from model import Brain,CategoricalPolicy
+from model import build_model
 from engine import MortalEngine
 from libriichi.arena import OneVsThree
 from config import config
@@ -29,10 +29,9 @@ def main():
         state = torch.load(cfg['champion']['state_file'], weights_only=False, map_location=torch.device('cpu'))
         cham_cfg = state['config']
         version = cham_cfg['control'].get('version', 1)
-        conv_channels = cham_cfg['resnet']['conv_channels']
-        num_blocks = cham_cfg['resnet']['num_blocks']
-        mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
-        dqn = CategoricalPolicy().eval()
+        mortal, dqn = build_model(cham_cfg)
+        mortal.eval()
+        dqn.eval()
         mortal.load_state_dict(state['mortal'])
         dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
         if cfg['champion']['enable_compile']:
@@ -52,10 +51,9 @@ def main():
     state = torch.load(cfg['challenger']['state_file'], weights_only=False, map_location=torch.device('cpu'))
     chal_cfg = state['config']
     version = chal_cfg['control'].get('version', 1)
-    conv_channels = chal_cfg['resnet']['conv_channels']
-    num_blocks = chal_cfg['resnet']['num_blocks']
-    mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
-    dqn = CategoricalPolicy().eval()
+    mortal, dqn = build_model(chal_cfg)
+    mortal.eval()
+    dqn.eval()
     mortal.load_state_dict(state['mortal'])
     dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
     if cfg['challenger']['enable_compile']:

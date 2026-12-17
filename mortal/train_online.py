@@ -27,7 +27,7 @@ def train():
     from player import TestPlayer
     from dataloader import FileDatasetsIter, worker_init_fn
     from lr_scheduler import LinearWarmUpCosineAnnealingLR
-    from model import Brain, CategoricalPolicy
+    from model import build_model
     from libriichi.consts import obs_shape
     from config import config
     from copy import deepcopy
@@ -67,8 +67,9 @@ def train():
     clip_ratio = config['policy']['clip_ratio']
     dual_clip = config['policy']['dual_clip']
 
-    mortal = Brain(version=version, **config['resnet'], Norm="GN").to(device)
-    policy_net = CategoricalPolicy().to(device)
+    mortal, policy_net = build_model(config)
+    mortal = mortal.to(device)
+    policy_net = policy_net.to(device)
     all_models = (mortal, policy_net)
     if enable_compile:
         for m in all_models:
@@ -77,7 +78,7 @@ def train():
     Old_mortal = deepcopy(mortal).eval()
     Old_policy_net = deepcopy(policy_net).eval()
     
-    logging.info(f'version: {version}')
+    logging.info(f"version: {version} | arch: {config['resnet'].get('arch', 'resnet')}")
     logging.info(f'obs shape: {obs_shape(version)}')
     logging.info(f'mortal params: {parameter_count(mortal):,}')
     logging.info(f'policy params: {parameter_count(policy_net):,}')

@@ -5,7 +5,7 @@ import sys
 import json
 import torch
 from datetime import datetime, timezone
-from model import Brain, CategoricalPolicy, GRP
+from model import build_model, GRP
 from engine import MortalEngine
 from common import filtered_trimmed_lines
 from libriichi.mjai import Bot
@@ -30,16 +30,18 @@ def main():
     state = torch.load(config['control']['state_file'], weights_only=False, map_location=torch.device('cpu'))
     cfg = state['config']
     version = cfg['control'].get('version', 1)
+    arch = cfg['resnet'].get('arch', 'resnet')
     num_blocks = cfg['resnet']['num_blocks']
     conv_channels = cfg['resnet']['conv_channels']
     if 'tag' in state:
         tag = state['tag']
     else:
         time = datetime.fromtimestamp(state['timestamp'], tz=timezone.utc).strftime('%y%m%d%H')
-        tag = f'mortal{version}-b{num_blocks}c{conv_channels}-t{time}'
+        tag = f'mortal{version}-{arch}-b{num_blocks}c{conv_channels}-t{time}'
 
-    mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
-    dqn = CategoricalPolicy().eval()
+    mortal, dqn = build_model(cfg)
+    mortal.eval()
+    dqn.eval()
     mortal.load_state_dict(state['mortal'])
     policy_state = state.get('policy_net', state.get('current_dqn'))
     if policy_state is None:

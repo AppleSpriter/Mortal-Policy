@@ -6,7 +6,7 @@ import shutil
 import secrets
 import logging
 from os import path
-from model import Brain, DQN,CategoricalPolicy
+from model import build_model
 from engine import MortalEngine
 from libriichi.stat import Stat
 from libriichi.arena import OneVsThree
@@ -29,10 +29,9 @@ class TestPlayer:
         state = torch.load(state_file, weights_only=False, map_location=torch.device('cpu'))
         cfg = state['config']
         version = cfg['control'].get('version', 1)
-        conv_channels = cfg['resnet']['conv_channels']
-        num_blocks = cfg['resnet']['num_blocks']
-        stable_mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
-        stable_dqn = CategoricalPolicy().eval()
+        stable_mortal, stable_dqn = build_model(cfg)
+        stable_mortal.eval()
+        stable_dqn.eval()
         stable_mortal.load_state_dict(state['mortal'])
         stable_dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
         if baseline_cfg['enable_compile']:
@@ -96,10 +95,9 @@ class TrainPlayer:
         state = torch.load(baseline_cfg['state_file'], weights_only=False, map_location=torch.device('cpu'))
         cfg = state['config']
         version = cfg['control'].get('version', 1)
-        conv_channels = cfg['resnet']['conv_channels']
-        num_blocks = cfg['resnet']['num_blocks']
-        stable_mortal = Brain(version=version, conv_channels=conv_channels, num_blocks=num_blocks,Norm="GN").eval()
-        stable_dqn = CategoricalPolicy().eval()
+        stable_mortal, stable_dqn = build_model(cfg)
+        stable_mortal.eval()
+        stable_dqn.eval()
         stable_mortal.load_state_dict(state['mortal'])
         stable_dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
 

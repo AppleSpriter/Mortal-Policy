@@ -57,11 +57,15 @@ num_epochs = 1
 enable_augmentation = false
 augmented_first = false
 
-# 3060 Ti 甜点规格：b16c256（约 8.63M 参数，速度是 b24c512 的 ~4 倍）
-# 离线想加码可升到 num_blocks = 20, conv_channels = 256（10.25M）
+# 3060 Ti 推荐架构：hybrid_transformer（分花色局部卷积 + 34-Token Transformer + 牌位解耦动作头，约 7.7M 参数）
+# 如需切回原版 1D ResNet 做 A/B 对照，改为：arch = 'resnet', conv_channels = 256, num_blocks = 16
 [resnet]
+arch = 'hybrid_transformer'
 conv_channels = 256
-num_blocks = 16
+num_blocks = 8
+num_tf_layers = 4
+num_heads = 8
+dropout = 0.0
 
 [env]
 pts = [6.0, 4.0, 2.0, 0.0]

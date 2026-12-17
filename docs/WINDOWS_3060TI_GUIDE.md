@@ -30,11 +30,14 @@ pip install numpy tqdm toml tensorboard
 .\scripts\build_windows.ps1 -NoMimalloc
 ```
 
-如需同时测 `b16c256` 在本机 3060 Ti 上 `batch=128` 的真实单步耗时和峰值显存：
+如需同时测默认 `hybrid_transformer`（分花色局部卷积 + 34-Token Transformer + 牌位解耦动作头）与原版 `resnet` 在本机 3060 Ti 上 `batch=128` 的真实单步耗时和峰值显存：
 
 ```powershell
-python .\scripts\smoke_test.py --bench-target
+python .\scripts\smoke_test.py --arch hybrid_transformer --bench-target
+python .\scripts\smoke_test.py --arch resnet --bench-target
 ```
+
+> **架构切换与跨架构对战：** `mortal/config.win_3060ti_16g.toml` 默认启用 `arch = 'hybrid_transformer'`（`conv_channels = 256, num_blocks = 8, num_tf_layers = 4, num_heads = 8`）。由于每个 `.pth` 内部自带训练时的 `config`，`one_vs_three.py` 与 `TrainPlayer` 支持**不同架构的权重直接 1v3 同台对战**（例如用 `hybrid_transformer` 作为 Challenger 对抗 `resnet` Baseline）。
 
 ## 3. 准备牌谱数据（天凤 -> MJAI `.json.gz`）
 

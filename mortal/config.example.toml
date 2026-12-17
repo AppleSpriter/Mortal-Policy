@@ -55,8 +55,13 @@ augmented_first = false
 #Beyond a certain scale, it has minimal impact on final performance but significantly affects training. 
 #This is simply a default configuration and not a recommendation for Mortal-policy.
 [resnet]
+# arch: 'resnet' (default) or 'hybrid_transformer'
+arch = 'resnet'
 conv_channels = 512
 num_blocks = 24
+num_tf_layers = 4
+num_heads = 8
+dropout = 0.0
 
 [env]
 pts = [6.0, 4.0, 2.0, 0.0]
