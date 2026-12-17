@@ -38,12 +38,21 @@ python .\scripts\smoke_test.py --bench-target
 
 ## 3. 准备牌谱数据（天凤 -> MJAI `.json.gz`）
 
-`Mortal-Policy` 读取标准 **MJAI `.json.gz`** 牌谱，建议按 95% / 5% 划分放到：
+仓库已内置 [scripts/download_tenhou_mjai.py](../scripts/download_tenhou_mjai.py)，可直接拉取天凤凤凰桌（四鳳南喰赤）牌谱、转成 MJAI `.json.gz`、通过 `libriichi` 逐局校验，并自动按 95% / 5% 分到 `mortal\work\dataset\train\` 和 `mortal\work\dataset\val\`：
 
-- 训练集：`mortal\work\dataset\train\...\*.json.gz`
-- 验证集：`mortal\work\dataset\val\...\*.json.gz`
+```powershell
+# 先下 50 场测试闭环（自动校验并分好 train / val）
+python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --limit 50
 
-工具推荐：使用 [NikkeTryHard/tenhou-to-mjai](https://github.com/NikkeTryHard/tenhou-to-mjai) 批量将天凤凤凰桌（四鳳）XML 日志高速转为 `.json.gz`。建议先用 **1~2 万场半庄** 跑通全流程，确认指标收敛后再拉满到 10 万+ 场。
+# 拉取近 7 日全部四凤南喰赤牌谱（支持断点续传，自动跳过已有）
+python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --limit 0
+```
+
+如需大批量训练（10 万+ 场），可前往 [天凤過去ログ](https://tenhou.net/sc/raw/) 下载历年索引包解压到某目录（如 `D:\tenhou_2025`），再用 `--index-dir` 批量拉取转换：
+
+```powershell
+python .\scripts\download_tenhou_mjai.py --index-dir D:\tenhou_2025 --out-dir .\mortal\work\dataset --limit 20000
+```
 
 ## 4. 三阶段训练流程
 
