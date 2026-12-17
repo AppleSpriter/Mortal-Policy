@@ -12,9 +12,11 @@ from config import config
 def main():
     cfg = config['1v3']
     games_per_iter = cfg['games_per_iter']
-    seeds_per_iter = games_per_iter // 4
+    seeds_per_iter = max(1, games_per_iter // 4)
     iters = cfg['iters']
     log_dir = cfg['log_dir']
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
     use_akochan = cfg['akochan']['enabled']
 
     if (key := cfg.get('seed_key', -1)) == -1:
@@ -24,7 +26,7 @@ def main():
         os.environ['AKOCHAN_DIR'] = cfg['akochan']['dir']
         os.environ['AKOCHAN_TACTICS'] = cfg['akochan']['tactics']
     else:
-        state = torch.load(cfg['champion']['state_file'], weights_only=True, map_location=torch.device('cpu'))
+        state = torch.load(cfg['champion']['state_file'], weights_only=False, map_location=torch.device('cpu'))
         cham_cfg = state['config']
         version = cham_cfg['control'].get('version', 1)
         conv_channels = cham_cfg['resnet']['conv_channels']
@@ -32,7 +34,7 @@ def main():
         mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
         dqn = CategoricalPolicy().eval()
         mortal.load_state_dict(state['mortal'])
-        dqn.load_state_dict(state['policy_net'])
+        dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
         if cfg['champion']['enable_compile']:
             mortal.compile()
             dqn.compile()
@@ -47,7 +49,7 @@ def main():
             name = cfg['champion']['name'],
         )
 
-    state = torch.load(cfg['challenger']['state_file'], weights_only=True, map_location=torch.device('cpu'))
+    state = torch.load(cfg['challenger']['state_file'], weights_only=False, map_location=torch.device('cpu'))
     chal_cfg = state['config']
     version = chal_cfg['control'].get('version', 1)
     conv_channels = chal_cfg['resnet']['conv_channels']
@@ -55,7 +57,7 @@ def main():
     mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
     dqn = CategoricalPolicy().eval()
     mortal.load_state_dict(state['mortal'])
-    dqn.load_state_dict(state['policy_net'])
+    dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
     if cfg['challenger']['enable_compile']:
         mortal.compile()
         dqn.compile()

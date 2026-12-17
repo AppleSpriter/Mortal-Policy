@@ -4,7 +4,8 @@ import warnings
 import torch
 import numpy as np
 
-sys.stdin.reconfigure(encoding='utf-8')
+if sys.stdin is not None and hasattr(sys.stdin, 'reconfigure'):
+    sys.stdin.reconfigure(encoding='utf-8')
 
 logging.basicConfig(
     stream = sys.stderr,

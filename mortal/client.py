@@ -78,8 +78,11 @@ def main():
             })
             logging.info('logs have been submitted')
         gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if device.type == 'cuda':
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        elif device.type == 'mps' and hasattr(torch, 'mps'):
+            torch.mps.empty_cache()
 
 if __name__ == '__main__':
     try:

@@ -1,0 +1,175 @@
+# Windows + RTX 3060 Ti (8GB VRAM) + i5-12600KF (10C/16T) + 16GB RAM 推荐起始配置
+# 使用方式（PowerShell，工作目录在 mortal/ 下）：
+#   $env:MORTAL_CFG = "config.win_3060ti_16g.toml"
+#   python train_grp.py
+#   python train_offline_phase1.py
+#   # 在线阶段将下方 online 改为 true，并把离线产物复制为 work/baseline.pth 后分三窗口运行 server.py / client.py / train_online.py
+
+[control]
+version = 4
+# 离线预训练（train_offline_phase1.py）设 false；在线自博弈（train_online.py）改 true
+online = false
+
+state_file = './work/mortal.pth'
+best_state_file = './work/best.pth'
+tensorboard_dir = './work/tb/policy'
+
+device = 'cuda:0'
+enable_cudnn_benchmark = true
+# 3060 Ti (Ampere) 必开 AMP：显存减半、吞吐翻倍
+enable_amp = true
+# Windows 上 torch.compile(Triton) 兼容性差，保持 false
+enable_compile = false
+
+# 128 * 4 = 512 等效 batch，单步激活显存压在 ~0.3 GB（b16c256）
+batch_size = 128
+opt_step_every = 4
+
+save_every = 400
+# 离线冷启动无 baseline.pth 时设 0 跳过 test_play；有 baseline.pth 后可改为 4000 / 8000
+test_every = 0
+submit_every = 400
+old_update_every = 400
+
+# 在线自博弈采样配置（16GB 内存 + 8GB 显存友好）
+[train_play.default]
+games = 200
+log_dir = './work/train_play'
+repeats = 1
+explore_rate = 1.0
+
+[test_play]
+games = 400
+log_dir = './work/test_play'
+
+[dataset]
+# 把转换好的 MJAI .json.gz 牌谱放到 mortal/work/dataset/ 下（支持子目录）
+globs = ['./work/dataset/train/**/*.json.gz']
+file_index = './work/file_index.pth'
+# 16GB 内存保护：每批加载 6 个半庄（约 400~500 MB 内存缓冲），不要盲目调大
+file_batch_size = 6
+reserve_ratio = 0.0
+# Windows 下 multiprocessing 为 spawn，num_workers = 0 可避免多进程复制 2GB+ 内存，
+# 且 Rust GameplayLoader 本身已用 rayon 多线程并行解析
+num_workers = 0
+player_names_files = []
+num_epochs = 1
+enable_augmentation = false
+augmented_first = false
+
+# 3060 Ti 甜点规格：b16c256（约 8.63M 参数，速度是 b24c512 的 ~4 倍）
+# 离线想加码可升到 num_blocks = 20, conv_channels = 256（10.25M）
+[resnet]
+conv_channels = 256
+num_blocks = 16
+
+[env]
+pts = [6.0, 4.0, 2.0, 0.0]
+
+# 注意：超参为合理起始值，建议观察 TensorBoard 中的 loss / entropy / important_ratio 微调
+[policy]
+# awr_beta <= 0 时自动退化为纯 Behavior Cloning（BC）；> 0 时为 AWR（推荐先 BC 1 epoch 或直接 awr_beta = 1.0~2.0）
+awr_beta = 1.0
+awr_clip = 20.0
+entropy_weight = 1e-3
+clip_ratio = 0.2
+dual_clip = 3.0
+
+[optim]
+eps = 1e-8
+betas = [0.9, 0.999]
+weight_decay = 0.05
+max_grad_norm = 0.5
+
+[optim.scheduler]
+peak = 3e-4
+final = 3e-5
+warm_up_steps = 1000
+max_steps = 100000
+
+[baseline.train]
+device = 'cuda:0'
+enable_amp = true
+enable_compile = false
+state_file = './work/baseline.pth'
+
+[baseline.test]
+device = 'cuda:0'
+enable_amp = true
+enable_compile = false
+# 离线冷启动可先留空或等训完一版后复制 work/mortal.pth -> work/baseline.pth
+state_file = './work/baseline.pth'
+
+[online]
+history_window = 50
+enable_compile = false
+
+[online.remote]
+host = '127.0.0.1'
+port = 5000
+
+[online.server]
+buffer_dir = './work/buffer'
+drain_dir = './work/drain'
+sample_reuse_rate = 0
+sample_reuse_threshold = 0
+# 3060 Ti + 16GB 内存单卡强烈建议保持 force_sequential = true：
+# 先采满 400 局（约 2 轮 client.py）再训练，避免采样与反向传播同时抢显存/内存峰值
+capacity = 400
+force_sequential = true
+
+[1v3]
+seed_key = -1
+games_per_iter = 400
+iters = 10
+log_dir = './work/1v3'
+
+[1v3.challenger]
+device = 'cuda:0'
+name = 'mortal'
+state_file = './work/mortal.pth'
+stochastic_latent = false
+enable_compile = false
+enable_amp = true
+enable_rule_based_agari_guard = true
+
+[1v3.champion]
+device = 'cuda:0'
+name = 'baseline'
+state_file = './work/baseline.pth'
+stochastic_latent = false
+enable_compile = false
+enable_amp = true
+enable_rule_based_agari_guard = true
+
+[1v3.akochan]
+enabled = false
+dir = ''
+tactics = ''
+
+[grp]
+state_file = './work/grp.pth'
+
+[grp.network]
+hidden_size = 64
+num_layers = 2
+
+[grp.control]
+# GRP 仅 5.8 万参数，float64 在 CUDA 或 CPU 上都极快；CPU 可省显存，CUDA 更快
+device = 'cuda:0'
+enable_cudnn_benchmark = false
+tensorboard_dir = './work/tb/grp'
+
+batch_size = 512
+save_every = 1000
+val_steps = 200
+
+[grp.dataset]
+train_globs = ['./work/dataset/train/**/*.json.gz']
+val_globs = ['./work/dataset/val/**/*.json.gz']
+file_index = './work/grp_file_index.pth'
+file_batch_size = 30
+num_workers = 0
+
+[grp.optim]
+lr = 1e-4

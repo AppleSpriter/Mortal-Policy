@@ -1,3 +1,4 @@
+import gc
 import torch
 import numpy as np
 import os
@@ -14,9 +15,18 @@ from config import config
 class TestPlayer:
     def __init__(self):
         baseline_cfg = config['baseline']['test']
-        device = torch.device(baseline_cfg['device'])
+        state_file = baseline_cfg.get('state_file', '')
+        self.chal_version = config['control']['version']
+        self.log_dir = path.abspath(config['test_play']['log_dir'])
+        if not state_file or not path.exists(state_file):
+            logging.warning(f'test baseline checkpoint not found ({state_file!r}); periodic test_play disabled')
+            self.baseline_engine = None
+            return
 
-        state = torch.load(baseline_cfg['state_file'], weights_only=True, map_location=torch.device('cpu'))
+        device = torch.device(baseline_cfg['device'])
+        enable_amp = baseline_cfg.get('enable_amp', device.type == 'cuda')
+
+        state = torch.load(state_file, weights_only=False, map_location=torch.device('cpu'))
         cfg = state['config']
         version = cfg['control'].get('version', 1)
         conv_channels = cfg['resnet']['conv_channels']
@@ -24,7 +34,7 @@ class TestPlayer:
         stable_mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
         stable_dqn = CategoricalPolicy().eval()
         stable_mortal.load_state_dict(state['mortal'])
-        stable_dqn.load_state_dict(state['policy_net'])
+        stable_dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
         if baseline_cfg['enable_compile']:
             stable_mortal.compile()
             stable_dqn.compile()
@@ -35,27 +45,31 @@ class TestPlayer:
             is_oracle = False,
             version = version,
             device = device,
-            enable_amp = True,
+            enable_amp = enable_amp,
             enable_rule_based_agari_guard = True,
             name = 'baseline',
         )
-        self.chal_version = config['control']['version']
-        self.log_dir = path.abspath(config['test_play']['log_dir'])
 
     def test_play(self, seed_count, mortal, dqn, device):
-        torch.backends.cudnn.benchmark = False
+        if self.baseline_engine is None:
+            logging.warning('skipping test_play because baseline_engine is not initialized')
+            return None
+        if device.type == 'cuda':
+            torch.backends.cudnn.benchmark = False
         engine_chal = MortalEngine(
             mortal,
             dqn,
             is_oracle = False,
             version = self.chal_version,
             device = device,
-            enable_amp = True,
+            enable_amp = config['control'].get('enable_amp', device.type == 'cuda') and device.type == 'cuda',
             name = 'mortal',
         )
 
+        gc.collect()
         if path.isdir(self.log_dir):
             shutil.rmtree(self.log_dir)
+        os.makedirs(self.log_dir, exist_ok=True)
 
         env = OneVsThree(
             disable_progress_bar = False,
@@ -65,19 +79,21 @@ class TestPlayer:
             challenger = engine_chal,
             champion = self.baseline_engine,
             seed_start = (10000, 0x2000),
-            seed_count = seed_count,
+            seed_count = max(1, seed_count),
         )
 
         stat = Stat.from_dir(self.log_dir, 'mortal')
-        torch.backends.cudnn.benchmark = config['control']['enable_cudnn_benchmark']
+        if device.type == 'cuda':
+            torch.backends.cudnn.benchmark = config['control']['enable_cudnn_benchmark']
         return stat
 
 class TrainPlayer:
     def __init__(self):
         baseline_cfg = config['baseline']['train']
         device = torch.device(baseline_cfg['device'])
+        enable_amp = baseline_cfg.get('enable_amp', device.type == 'cuda')
 
-        state = torch.load(baseline_cfg['state_file'], weights_only=True, map_location=torch.device('cpu'))
+        state = torch.load(baseline_cfg['state_file'], weights_only=False, map_location=torch.device('cpu'))
         cfg = state['config']
         version = cfg['control'].get('version', 1)
         conv_channels = cfg['resnet']['conv_channels']
@@ -85,7 +101,7 @@ class TrainPlayer:
         stable_mortal = Brain(version=version, conv_channels=conv_channels, num_blocks=num_blocks,Norm="GN").eval()
         stable_dqn = CategoricalPolicy().eval()
         stable_mortal.load_state_dict(state['mortal'])
-        stable_dqn.load_state_dict(state['policy_net'])
+        stable_dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
 
         if baseline_cfg['enable_compile']:
             stable_mortal.compile()
@@ -97,7 +113,7 @@ class TrainPlayer:
             is_oracle = False,
             version = version,
             device = device,
-            enable_amp = True,
+            enable_amp = enable_amp,
             enable_rule_based_agari_guard = True,
             name = 'baseline',
         )
@@ -110,13 +126,14 @@ class TrainPlayer:
         self.train_key = secrets.randbits(64)
         self.train_seed = 10000
         self.explore_rate = cfg['explore_rate']
-        self.seed_count = cfg['games'] // 4
+        self.seed_count = max(1, cfg['games'] // 4)
         self.repeats = cfg['repeats']
 
         self.repeat_counter = 0
 
     def train_play(self, mortal, dqn, device):
-        torch.backends.cudnn.benchmark = False
+        if device.type == 'cuda':
+            torch.backends.cudnn.benchmark = False
         engine_chal = MortalEngine(
             mortal,
             dqn,
@@ -124,12 +141,14 @@ class TrainPlayer:
             version = self.chal_version,
             explore_rate = self.explore_rate,
             device = device,
-            enable_amp = True,
+            enable_amp = config['control'].get('enable_amp', device.type == 'cuda') and device.type == 'cuda',
             name = 'trainee',
         )
 
+        gc.collect()
         if path.isdir(self.log_dir):
             shutil.rmtree(self.log_dir)
+        os.makedirs(self.log_dir, exist_ok=True)
 
         env = OneVsThree(
             disable_progress_bar = False,
@@ -149,5 +168,6 @@ class TrainPlayer:
         rankings = np.array(rankings)
         file_list = list(map(lambda p: path.join(self.log_dir, p), os.listdir(self.log_dir)))
 
-        torch.backends.cudnn.benchmark = config['control']['enable_cudnn_benchmark']
+        if device.type == 'cuda':
+            torch.backends.cudnn.benchmark = config['control']['enable_cudnn_benchmark']
         return rankings, file_list

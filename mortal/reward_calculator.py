@@ -1,6 +1,11 @@
+import threading
 import torch
 import numpy as np
-from multiprocessing import Manager, Value
+
+
+class _LocalValue:
+    def __init__(self, value):
+        self.value = value
 
 class RewardCalculator:
     def __init__(self, grp=None, pts=None, uniform_init=False, shared_stats=None):
@@ -12,12 +17,11 @@ class RewardCalculator:
         self.pts = torch.tensor(pts, dtype=torch.float64, device=self.device)
 
         if shared_stats is None:
-            manager = Manager()
             self.shared_stats = {
-                'count': manager.Value('i', 0),
-                'mean': manager.Value('d', 0.0),
-                'M2': manager.Value('d', 0.0),
-                'lock': manager.Lock()
+                'count': _LocalValue(0),
+                'mean': _LocalValue(0.0),
+                'M2': _LocalValue(0.0),
+                'lock': threading.Lock(),
             }
         else:
             self.shared_stats = shared_stats

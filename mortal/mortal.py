@@ -26,8 +26,8 @@ def main():
         sys.exit(1)
     review_mode = os.environ.get('MORTAL_REVIEW_MODE', '0') == '1'
 
-    device = torch.device('cpu')
-    state = torch.load(config['control']['state_file'], weights_only=True, map_location=torch.device('cpu'))
+    device = torch.device(os.environ.get('MORTAL_DEVICE', 'cpu'))
+    state = torch.load(config['control']['state_file'], weights_only=False, map_location=torch.device('cpu'))
     cfg = state['config']
     version = cfg['control'].get('version', 1)
     num_blocks = cfg['resnet']['num_blocks']
@@ -41,7 +41,10 @@ def main():
     mortal = Brain(version=version, num_blocks=num_blocks, conv_channels=conv_channels,Norm = "GN").eval()
     dqn = CategoricalPolicy().eval()
     mortal.load_state_dict(state['mortal'])
-    dqn.load_state_dict(state['current_dqn'])
+    policy_state = state.get('policy_net', state.get('current_dqn'))
+    if policy_state is None:
+        raise KeyError("Checkpoint missing 'policy_net' (and fallback 'current_dqn') key")
+    dqn.load_state_dict(policy_state)
 
     engine = MortalEngine(
         mortal,
@@ -69,7 +72,7 @@ def main():
 
     if review_mode:
         grp = GRP(**config['grp']['network'])
-        grp_state = torch.load(config['grp']['state_file'], weights_only=True, map_location=torch.device('cpu'))
+        grp_state = torch.load(config['grp']['state_file'], weights_only=False, map_location=torch.device('cpu'))
         grp.load_state_dict(grp_state['model'])
 
         ins = Grp.load_log('\n'.join(logs))

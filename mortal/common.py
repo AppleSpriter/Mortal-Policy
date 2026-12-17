@@ -1,7 +1,10 @@
+import os
+import threading
 import torch
 import socket
 import struct
 import time
+from multiprocessing import Manager
 from typing import *
 from io import BytesIO
 from functools import partial
@@ -81,3 +84,40 @@ def recv_binary(conn: socket.socket, size):
 class UnexpectedEOF(Exception):
     def __init__(self):
         super().__init__('unexpected EOF')
+
+
+class _LocalValue:
+    def __init__(self, value):
+        self.value = value
+
+
+def make_shared_stats(num_workers: int):
+    if num_workers > 0:
+        manager = Manager()
+        shared_stats = {
+            'count': manager.Value('i', 0),
+            'mean': manager.Value('d', 0.0),
+            'M2': manager.Value('d', 0.0),
+            'lock': manager.Lock(),
+        }
+        return manager, shared_stats
+    shared_stats = {
+        'count': _LocalValue(0),
+        'mean': _LocalValue(0.0),
+        'M2': _LocalValue(0.0),
+        'lock': threading.Lock(),
+    }
+    return None, shared_stats
+
+
+def ensure_parent_dir(filepath: str):
+    parent = os.path.dirname(os.path.abspath(filepath))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def atomic_torch_save(obj, filepath: str):
+    ensure_parent_dir(filepath)
+    tmp_path = f'{filepath}.tmp'
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, filepath)

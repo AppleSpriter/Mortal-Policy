@@ -40,7 +40,7 @@ class FileDatasetsIter(IterableDataset):
 
     def build_iter(self):
         self.grp = GRP(**config['grp']['network'])
-        grp_state = torch.load(config['grp']['state_file'], weights_only=True, map_location=torch.device('cpu'))
+        grp_state = torch.load(config['grp']['state_file'], weights_only=False, map_location=torch.device('cpu'))
         self.grp.load_state_dict(grp_state['model'])
         self.reward_calc = RewardCalculator(
             self.grp,

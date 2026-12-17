@@ -1,6 +1,7 @@
 import prelude
 
 import random
+import os
 import torch
 import logging
 from os import path
@@ -13,7 +14,7 @@ from torch.utils.data import DataLoader, IterableDataset
 from torch.utils.tensorboard import SummaryWriter
 from model import GRP
 from libriichi.dataset import Grp
-from common import tqdm
+from common import tqdm, atomic_torch_save, ensure_parent_dir
 from config import config
 
 class GrpFileDatasetsIter(IterableDataset):
@@ -71,12 +72,14 @@ def collate(batch):
         lengths.append(len(inputs_seq))
         rank_by_players.append(rank_by_player)
 
+    use_pin = torch.cuda.is_available()
     lengths = torch.tensor(lengths)
-    rank_by_players = torch.tensor(rank_by_players, dtype=torch.int64, pin_memory=True)
+    rank_by_players = torch.tensor(rank_by_players, dtype=torch.int64, pin_memory=use_pin)
 
     padded = pad_sequence(inputs, batch_first=True)
     packed_inputs = pack_padded_sequence(padded, lengths, batch_first=True, enforce_sorted=False)
-    packed_inputs.pin_memory()
+    if use_pin:
+        packed_inputs = packed_inputs.pin_memory()
 
     return packed_inputs, rank_by_players
 
@@ -87,8 +90,8 @@ def train():
     val_steps = cfg['control']['val_steps']
 
     device = torch.device(cfg['control']['device'])
-    torch.backends.cudnn.benchmark = cfg['control']['enable_cudnn_benchmark']
     if device.type == 'cuda':
+        torch.backends.cudnn.benchmark = cfg['control']['enable_cudnn_benchmark']
         logging.info(f'device: {device} ({torch.cuda.get_device_name(device)})')
     else:
         logging.info(f'device: {device}')
@@ -98,7 +101,7 @@ def train():
 
     state_file = cfg['state_file']
     if path.exists(state_file):
-        state = torch.load(state_file, weights_only=True, map_location=device)
+        state = torch.load(state_file, weights_only=False, map_location=device)
         timestamp = datetime.fromtimestamp(state['timestamp']).strftime('%Y-%m-%d %H:%M:%S')
         logging.info(f'loaded: {timestamp}')
         grp.load_state_dict(state['model'])
@@ -114,7 +117,7 @@ def train():
     train_globs = cfg['dataset']['train_globs']
     val_globs = cfg['dataset']['val_globs']
     if path.exists(file_index):
-        index = torch.load(file_index, weights_only=True)
+        index = torch.load(file_index, weights_only=False)
         train_file_list = index['train_file_list']
         val_file_list = index['val_file_list']
     else:
@@ -127,8 +130,16 @@ def train():
             val_file_list.extend(glob(pat, recursive=True))
         train_file_list.sort(reverse=True)
         val_file_list.sort(reverse=True)
-        torch.save({'train_file_list': train_file_list, 'val_file_list': val_file_list}, file_index)
+        atomic_torch_save({'train_file_list': train_file_list, 'val_file_list': val_file_list}, file_index)
+    if len(train_file_list) == 0:
+        raise ValueError(f'No training files matched grp.dataset.train_globs: {train_globs}')
+    if len(val_file_list) == 0:
+        raise ValueError(f'No validation files matched grp.dataset.val_globs: {val_globs}')
+    os.makedirs(cfg['control']['tensorboard_dir'], exist_ok=True)
     writer = SummaryWriter(cfg['control']['tensorboard_dir'])
+
+    default_workers = 0 if os.name == 'nt' else 1
+    num_workers = cfg['dataset'].get('num_workers', default_workers)
 
     train_file_data = GrpFileDatasetsIter(
         file_list = train_file_list,
@@ -139,7 +150,7 @@ def train():
         dataset = train_file_data,
         batch_size = batch_size,
         drop_last = True,
-        num_workers = 1,
+        num_workers = num_workers,
         collate_fn = collate,
     ))
 
@@ -152,7 +163,7 @@ def train():
         dataset = val_file_data,
         batch_size = batch_size,
         drop_last = True,
-        num_workers = 1,
+        num_workers = num_workers,
         collate_fn = collate,
     ))
 
@@ -232,7 +243,7 @@ def train():
                 'steps': steps,
                 'timestamp': datetime.now().timestamp(),
             }
-            torch.save(state, state_file)
+            atomic_torch_save(state, state_file)
             pb = tqdm(total=save_every, desc='TRAIN')
     pb.close()
 

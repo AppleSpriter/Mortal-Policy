@@ -2,6 +2,7 @@ import prelude
 
 import logging
 import shutil
+import time
 import torch
 import sys
 import os
@@ -103,7 +104,14 @@ class Handler(BaseRequestHandler):
                 old_drain_list = os.listdir(S.drain_dir)
                 for filename in old_drain_list:
                     filepath = path.join(S.drain_dir, filename)
-                    os.remove(filepath)
+                    for attempt in range(5):
+                        try:
+                            os.remove(filepath)
+                            break
+                        except PermissionError:
+                            if attempt == 4:
+                                raise
+                            time.sleep(0.5)
                 for filename in buffer_list:
                     src = path.join(S.buffer_dir, filename)
                     dst = path.join(S.drain_dir, filename)
@@ -153,8 +161,8 @@ def main():
         shutil.rmtree(S.buffer_dir)
     if path.isdir(S.drain_dir):
         shutil.rmtree(S.drain_dir)
-    os.makedirs(S.buffer_dir)
-    os.makedirs(S.drain_dir)
+    os.makedirs(S.buffer_dir, exist_ok=True)
+    os.makedirs(S.drain_dir, exist_ok=True)
 
     with Server(bind_addr, Handler, bind_and_activate=False) as server:
         server.allow_reuse_address = True
