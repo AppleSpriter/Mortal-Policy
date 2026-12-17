@@ -110,7 +110,7 @@ num_layers = 2
         from libriichi.dataset import Grp
         from libriichi.mjai import Bot
         from libriichi.stat import Stat
-        from model import build_model, GRP
+        from model import build_model, load_policy_state_compat, GRP
         from player import TestPlayer
 
         print(f'[1/6] Env OK | arch={args.arch} | device={device} | amp={use_amp} | v4 obs={obs_shape(4)} | actions={ACTION_SPACE}')
@@ -158,12 +158,12 @@ num_layers = 2
         atomic_torch_save({'model': grp.state_dict(), 'steps': 1}, grp_file)
         print(f'[3/6] GRP OK | samples={len(seqs)} | loss={grp_loss.item():.4f}')
 
-        # 4. DataLoader (num_workers=0, local shared_stats) + AWR + Dual-Clip PPO
+        # 4. DataLoader (num_workers=0, local shared_stats) + 4-Rank Critic + Risk-Averse AWR + PPO + KL
         _, shared_stats = make_shared_stats(num_workers=0)
         ds = FileDatasetsIter(
             version=4,
             file_list=log_files,
-            pts=[6.0, 4.0, 2.0, 0.0],
+            pts=[7.5, 5.0, 0.0, -20.0],
             shared_stats=shared_stats,
             file_batch_size=4,
             player_names=['trainee'],
@@ -174,12 +174,14 @@ num_layers = 2
             samples.append(item)
             if len(samples) >= 64:
                 break
-        assert len(samples) > 0
+        assert len(samples) > 0 and len(samples[0]) == 5
         obs = torch.as_tensor(np.stack([s[0] for s in samples]), dtype=torch.float32, device=device)
         actions = torch.as_tensor([s[1] for s in samples], dtype=torch.int64, device=device)
         masks = torch.as_tensor(np.stack([s[2] for s in samples]), dtype=torch.bool, device=device)
         advantage = torch.as_tensor([s[3] for s in samples], dtype=torch.float32, device=device)
+        target_rank_prob = torch.as_tensor(np.stack([s[4] for s in samples]), dtype=torch.float32, device=device)
         assert masks[range(len(samples)), actions].all()
+        assert torch.allclose(target_rank_prob.sum(-1), torch.ones(len(samples), device=device), atol=1e-4)
 
         brain_tr, pol_tr = build_model(config)
         brain_tr = brain_tr.to(device).train()
@@ -187,22 +189,27 @@ num_layers = 2
         opt = optim.AdamW(list(brain_tr.parameters()) + list(pol_tr.parameters()), lr=1e-4)
         scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
 
-        # Offline AWR
+        # Offline Risk-Averse AWR + 4-Rank Value Head + Unlikelihood
         with torch.autocast(device.type, enabled=use_amp):
-            dist = Categorical(probs=pol_tr(brain_tr(obs), masks))
-            exp_adv = torch.clamp(torch.exp(advantage / 1.0), max=20.0)
-            awr_loss = -(exp_adv * dist.log_prob(actions)).mean()
+            probs, rank_logits = pol_tr.forward_with_value(brain_tr(obs), masks)
+            dist = Categorical(probs=probs)
+            val_loss = -(target_rank_prob * F.log_softmax(rank_logits, dim=-1)).sum(-1).mean()
+            exp_adv = torch.clamp(torch.exp(advantage / 1.0), max=4.0)
+            awr_loss = -(exp_adv * dist.log_prob(actions)).mean() + 0.5 * val_loss
         scaler.scale(awr_loss).backward()
         scaler.step(opt)
         scaler.update()
         opt.zero_grad(set_to_none=True)
 
-        # Online Dual-Clip PPO (1D entropy, no accidental B x B broadcast)
+        # Online Dual-Clip PPO + 4-Rank Value Head
         with torch.no_grad():
             with torch.autocast(device.type, enabled=use_amp):
-                old_log_prob = Categorical(probs=pol_tr(brain_tr(obs), masks)).log_prob(actions)
+                old_probs = pol_tr(brain_tr(obs), masks)
+                old_log_prob = Categorical(probs=old_probs).log_prob(actions)
         with torch.autocast(device.type, enabled=use_amp):
-            dist = Categorical(probs=pol_tr(brain_tr(obs), masks))
+            probs, rank_logits = pol_tr.forward_with_value(brain_tr(obs), masks)
+            dist = Categorical(probs=probs)
+            val_loss2 = -(target_rank_prob * F.log_softmax(rank_logits, dim=-1)).sum(-1).mean()
             ratio = (dist.log_prob(actions) - old_log_prob).exp()
             loss1 = ratio * advantage
             loss2 = torch.clamp(ratio, 0.8, 1.2) * advantage
@@ -210,13 +217,14 @@ num_layers = 2
             clip_loss = torch.where(advantage < 0, torch.max(min_loss, 3.0 * advantage), min_loss)
             entropy = dist.entropy()
             assert entropy.shape == clip_loss.shape, f'Shape mismatch: {entropy.shape} vs {clip_loss.shape}'
-            ppo_loss = -(clip_loss + 1e-3 * entropy).mean()
+            kl = (probs * (probs.clamp(min=1e-8).log() - old_probs.clamp(min=1e-8).log())).masked_fill(~masks, 0.0).sum(-1).mean()
+            ppo_loss = -(clip_loss + 1e-3 * entropy).mean() + 0.5 * val_loss2 + 0.008 * kl
         scaler.scale(ppo_loss).backward()
         scaler.step(opt)
         scaler.update()
         opt.zero_grad(set_to_none=True)
         sync_device(device)
-        print(f'[4/6] AWR + PPO OK | awr_loss={awr_loss.item():.4f} | ppo_loss={ppo_loss.item():.4f} | entropy={entropy.mean().item():.4f}')
+        print(f'[4/6] Avoid-4th AWR + 4-Rank Critic + PPO OK | awr={awr_loss.item():.4f} | val={val_loss.item():.4f} | ppo={ppo_loss.item():.4f}')
 
         # 5. Checkpoint save & reload (verifying mortal.py / player.py / one_vs_three.py key compatibility)
         state = {
@@ -233,7 +241,7 @@ num_layers = 2
         brain_eval.eval()
         pol_eval.eval()
         brain_eval.load_state_dict(loaded['mortal'])
-        pol_eval.load_state_dict(loaded.get('policy_net', loaded.get('current_dqn')))
+        load_policy_state_compat(pol_eval, loaded.get('policy_net', loaded.get('current_dqn')))
         print(f'[5/6] Checkpoint Save/Reload OK | keys={sorted(loaded.keys())}')
 
         # 6. MJAI Bot protocol react

@@ -42,10 +42,13 @@ class FileDatasetsIter(IterableDataset):
         self.grp = GRP(**config['grp']['network'])
         grp_state = torch.load(config['grp']['state_file'], weights_only=False, map_location=torch.device('cpu'))
         self.grp.load_state_dict(grp_state['model'])
+        policy_cfg = config.get('policy', {})
         self.reward_calc = RewardCalculator(
             self.grp,
             self.pts,
-            shared_stats=self.shared_stats  
+            shared_stats=self.shared_stats,
+            downside_mult=policy_cfg.get('downside_mult', 1.0),
+            rank4_risk_penalty=policy_cfg.get('rank4_risk_penalty', 0.0),
         )
 
         for _ in range(self.num_epochs):
@@ -100,15 +103,17 @@ class FileDatasetsIter(IterableDataset):
 
                 grp_feature = grp.take_feature()
                 rank_by_player = grp.take_rank_by_player()
-                advantage = self.reward_calc.calc_delta_pt(player_id, grp_feature, rank_by_player)
-                assert len(advantage) >= at_kyoku[-1] + 1 
+                advantage, post_rank_prob = self.reward_calc.calc_kyoku_targets(player_id, grp_feature, rank_by_player)
+                assert len(advantage) >= at_kyoku[-1] + 1
 
                 for i in range(game_size):
+                    k_idx = at_kyoku[i]
                     entry = [
                         obs[i],
                         actions[i],
                         masks[i],
-                        advantage[at_kyoku[i]],
+                        advantage[k_idx],
+                        post_rank_prob[k_idx],
                     ]
                     if self.oracle:
                         entry.insert(1, invisible_obs[i])

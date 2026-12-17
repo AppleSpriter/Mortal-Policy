@@ -15,6 +15,7 @@ def train():
     from datetime import datetime
     from itertools import chain
     from torch import optim, nn
+    from torch.nn import functional as F
     from torch.amp import GradScaler
     from torch.nn.utils import clip_grad_norm_
     from torch.utils.data import DataLoader
@@ -23,11 +24,12 @@ def train():
     from common import (
         submit_param, parameter_count, drain, filtered_trimmed_lines, tqdm,
         make_shared_stats, atomic_torch_save, ensure_parent_dir,
+        get_eval_pts, calc_stat_avg_pt,
     )
     from player import TestPlayer
     from dataloader import FileDatasetsIter, worker_init_fn
     from lr_scheduler import LinearWarmUpCosineAnnealingLR
-    from model import build_model
+    from model import build_model, load_policy_state_compat
     from libriichi.consts import obs_shape
     from config import config
     from copy import deepcopy
@@ -50,6 +52,8 @@ def train():
     enable_compile = config['control']['enable_compile']
 
     pts = config['env']['pts']
+    eval_pts = get_eval_pts(config)
+    pts_tensor = torch.tensor(pts, dtype=torch.float32, device=device)
     file_batch_size = config['dataset']['file_batch_size']
     reserve_ratio = config['dataset']['reserve_ratio']
     num_workers = config['dataset']['num_workers']
@@ -61,8 +65,16 @@ def train():
     weight_decay = config['optim']['weight_decay']
     max_grad_norm = config['optim']['max_grad_norm']
 
-    awr_beta = config['policy']['awr_beta']
-    awr_clip = config['policy']['awr_clip']
+    policy_cfg = config['policy']
+    awr_beta = policy_cfg['awr_beta']
+    awr_clip = policy_cfg['awr_clip']
+    downside_mult = float(policy_cfg.get('downside_mult', 1.0))
+    rank4_risk_penalty = float(policy_cfg.get('rank4_risk_penalty', 0.0))
+    value_coef = float(policy_cfg.get('value_coef', 0.5))
+    critic_mix = float(policy_cfg.get('critic_mix', 0.6))
+    critic_warmup_steps = int(policy_cfg.get('critic_warmup_steps', 500))
+    unlikelihood_weight = float(policy_cfg.get('unlikelihood_weight', 0.0))
+    unlikelihood_threshold = float(policy_cfg.get('unlikelihood_threshold', -1.2))
 
     mortal, policy_net = build_model(config)
     mortal = mortal.to(device)
@@ -98,8 +110,9 @@ def train():
     scaler = GradScaler(device.type, enabled=enable_amp)
     test_player = TestPlayer() if test_every > 0 else None
     best_perf = {
-        'avg_rank': 4.,
-        'avg_pt': -135.,
+        'avg_rank': 4.0,
+        'avg_pt': float(min(eval_pts)),
+        'rank_4_rate': 1.0,
     }
 
     steps = 0
@@ -111,10 +124,13 @@ def train():
         timestamp = datetime.fromtimestamp(state['timestamp']).strftime('%Y-%m-%d %H:%M:%S')
         logging.info(f'loaded: {timestamp}')
         mortal.load_state_dict(state['mortal'])
-        policy_net.load_state_dict(state['policy_net'])
+        load_policy_state_compat(policy_net, state['policy_net'])
         if not online or state['config']['control']['online']:
-            optimizer.load_state_dict(state['optimizer'])
-            scheduler.load_state_dict(state['scheduler'])
+            try:
+                optimizer.load_state_dict(state['optimizer'])
+                scheduler.load_state_dict(state['scheduler'])
+            except Exception as err:
+                logging.warning(f'optimizer state changed, re-initializing optimizer: {err}')
             if 'shared_stats' in state and state['shared_stats'] is not None:
                 shared_stats['count'].value = state['shared_stats']['count']
                 shared_stats['mean'].value = state['shared_stats']['mean']
@@ -134,6 +150,8 @@ def train():
     writer = SummaryWriter(config['control']['tensorboard_dir'])
     stats = {
         'exp_adv': 0,
+        'value_loss': 0,
+        'ul_loss': 0,
         'loss': 0,
         'stats': 0,
     }
@@ -152,6 +170,9 @@ def train():
         else:
             player_names_set = set()
             for filename in config['dataset']['player_names_files']:
+                if not filename or not path.exists(filename):
+                    logging.warning(f'player_names_file not found ({filename!r}), skipping filter')
+                    continue
                 with open(filename, encoding='utf-8') as f:
                     player_names_set.update(filtered_trimmed_lines(f))
             player_names = list(player_names_set)
@@ -211,10 +232,11 @@ def train():
         remaining_actions = []
         remaining_masks = []
         remaining_advantage = []
+        remaining_rank_prob = []
         remaining_bs = 0
         pb = tqdm(total=save_every, desc='TRAIN', initial=steps % save_every)
 
-        def train_batch(obs, actions, masks,advantage):
+        def train_batch(obs, actions, masks, advantage, target_rank_prob):
             nonlocal steps
             nonlocal idx
             nonlocal pb
@@ -223,23 +245,59 @@ def train():
             actions = actions.to(dtype=torch.int64, device=device)
             masks = masks.to(dtype=torch.bool, device=device)
             advantage = advantage.to(dtype=torch.float32, device=device)
+            target_rank_prob = target_rank_prob.to(dtype=torch.float32, device=device)
             assert masks[range(batch_size), actions].all()
 
             with torch.autocast(device.type, enabled=enable_amp):
-                dist = Categorical(probs=policy_net(mortal(obs),masks))
+                probs, rank_logits = policy_net.forward_with_value(mortal(obs), masks)
+                dist = Categorical(probs=probs)
+
+                rank_log_probs = F.log_softmax(rank_logits, dim=-1)
+                value_loss = -(target_rank_prob * rank_log_probs).sum(dim=-1).mean()
+
+                # 融合 4顺位分布 Critic 的步级风险厌恶基线
+                eff_adv = advantage
+                if critic_mix > 0.0 and (awr_beta is not None and awr_beta > 0):
+                    with torch.no_grad():
+                        pred_p = rank_logits.detach().softmax(dim=-1)
+                        step_delta = (target_rank_prob - pred_p) @ pts_tensor
+                        if downside_mult != 1.0:
+                            step_delta = torch.where(step_delta < 0, step_delta * downside_mult, step_delta)
+                        if rank4_risk_penalty > 0.0:
+                            dp4 = torch.clamp(target_rank_prob[:, 3] - pred_p[:, 3], min=0.0)
+                            step_delta = step_delta - rank4_risk_penalty * dp4
+                        step_adv = (step_delta - step_delta.mean()) / step_delta.std().clamp(min=1e-5)
+                        mix = critic_mix * min(1.0, (steps + 1) / max(1, critic_warmup_steps))
+                        eff_adv = (1.0 - mix) * advantage + mix * step_adv
+
                 if awr_beta is None or awr_beta <= 0:
-                    exp_adv = torch.ones_like(advantage)
+                    exp_adv = torch.ones_like(eff_adv)
                 else:
-                    exp_adv = torch.exp(advantage/awr_beta)
+                    exp_adv = torch.exp(eff_adv / awr_beta)
                     if awr_clip is not None:
                         exp_adv = torch.clamp(exp_adv, max=awr_clip)
                 log_prob = dist.log_prob(actions)
-                loss = -(exp_adv * log_prob).mean()
+                policy_loss = -(exp_adv * log_prob).mean()
+
+                # 对显著恶化四位风险的非强制败招施加 Unlikelihood 负向排斥
+                ul_loss = torch.zeros((), dtype=torch.float32, device=device)
+                if unlikelihood_weight > 0.0 and (awr_beta is not None and awr_beta > 0):
+                    can_choose = masks.sum(dim=-1) > 1
+                    bad_mask = can_choose & (eff_adv < unlikelihood_threshold)
+                    if bad_mask.any():
+                        act_prob = probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                        bad_severity = torch.clamp(-eff_adv[bad_mask], max=3.0)
+                        ul_terms = -bad_severity * torch.log((1.0 - act_prob[bad_mask]).clamp(min=1e-6))
+                        ul_loss = unlikelihood_weight * ul_terms.mean()
+
+                loss = policy_loss + value_coef * value_loss + ul_loss
 
             scaler.scale(loss / opt_step_every).backward()
 
             with torch.inference_mode():
                 stats['exp_adv'] += exp_adv.mean()
+                stats['value_loss'] += value_loss
+                stats['ul_loss'] += ul_loss
                 stats['loss'] += loss
 
             steps += 1
@@ -258,6 +316,8 @@ def train():
             if steps % save_every == 0:
                 pb.close()
                 writer.add_scalar('exp_adv/exp_adv', stats['exp_adv'] / save_every, steps)
+                writer.add_scalar('value_loss', stats['value_loss'] / save_every, steps)
+                writer.add_scalar('ul_loss', stats['ul_loss'] / save_every, steps)
                 writer.add_scalar('loss', stats['loss'] / save_every, steps)
                 writer.flush()
 
@@ -287,16 +347,20 @@ def train():
                     mortal.train()
                     policy_net.train()
 
-                    avg_pt = float(stat.avg_pt([90, 45, 0, -135])) # for display only, never used in training
+                    avg_pt = calc_stat_avg_pt(stat, eval_pts)
                     avg_rank = float(stat.avg_rank)
-                    better = avg_pt >= best_perf['avg_pt'] and avg_rank <= best_perf['avg_rank']
+                    r4_rate = float(stat.rank_4_rate)
+                    prev_r4 = best_perf.get('rank_4_rate', 1.0)
+                    better = (avg_pt > best_perf['avg_pt']) or (
+                        math.isclose(avg_pt, best_perf['avg_pt'], rel_tol=1e-6) and r4_rate <= prev_r4
+                    )
                     if better:
                         past_best = best_perf.copy()
                         best_perf['avg_pt'] = avg_pt
                         best_perf['avg_rank'] = avg_rank
+                        best_perf['rank_4_rate'] = r4_rate
 
-                    logging.info(f'avg rank: {stat.avg_rank:.6}')
-                    logging.info(f'avg pt: {avg_pt:.6}')
+                    logging.info(f'avg rank: {avg_rank:.6} | 4th rate: {r4_rate:.2%} | avoid-4th pt: {avg_pt:.6}')
                     writer.add_scalar('test_play/avg_ranking', stat.avg_rank, steps)
                     writer.add_scalar('test_play/avg_pt', avg_pt, steps)
                     writer.add_scalars('test_play/ranking', {
@@ -351,16 +415,17 @@ def train():
                         shutil.copy(state_file, best_state_file)
                 pb = tqdm(total=save_every, desc='TRAIN')
 
-        for obs, actions, masks, advantage in data_loader:
+        for obs, actions, masks, advantage, target_rank_prob in data_loader:
             bs = obs.shape[0]
             if bs != batch_size:
                 remaining_obs.append(obs)
                 remaining_actions.append(actions)
                 remaining_masks.append(masks)
                 remaining_advantage.append(advantage)
+                remaining_rank_prob.append(target_rank_prob)
                 remaining_bs += bs
                 continue
-            train_batch(obs, actions, masks, advantage)
+            train_batch(obs, actions, masks, advantage, target_rank_prob)
 
         remaining_batches = remaining_bs // batch_size
         if remaining_batches > 0:
@@ -368,6 +433,7 @@ def train():
             actions = torch.cat(remaining_actions, dim=0)
             masks = torch.cat(remaining_masks, dim=0)
             advantage = torch.cat(remaining_advantage, dim=0)
+            target_rank_prob = torch.cat(remaining_rank_prob, dim=0)
 
             start = 0
             end = batch_size
@@ -377,6 +443,7 @@ def train():
                     actions[start:end],
                     masks[start:end],
                     advantage[start:end],
+                    target_rank_prob[start:end],
                 )
                 start = end
                 end += batch_size

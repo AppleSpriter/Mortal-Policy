@@ -197,13 +197,26 @@ class CategoricalPolicy(nn.Module):
         super().__init__()
         self.fc1 = nn.Linear(1024, 256)
         self.fc2 = nn.Linear(256, ACTION_SPACE)
+        self.value_fc1 = nn.Linear(1024, 256)
+        self.value_fc2 = nn.Linear(256, 4)
         orthogonal_init(self.fc1)
         orthogonal_init(self.fc2, gain=0.01)
+        orthogonal_init(self.value_fc1)
+        orthogonal_init(self.value_fc2, gain=0.1)
+
+    def _policy_probs(self, phi: Tensor, mask: Tensor) -> Tensor:
+        h = torch.tanh(self.fc1(phi))
+        logits = self.fc2(h).float().masked_fill(~mask, -torch.inf)
+        return torch.softmax(logits, dim=-1)
+
+    def predict_rank_logits(self, phi: Tensor) -> Tensor:
+        return self.value_fc2(F.silu(self.value_fc1(phi))).float()
+
+    def forward_with_value(self, phi: Tensor, mask: Tensor) -> Tuple[Tensor, Tensor]:
+        return self._policy_probs(phi, mask), self.predict_rank_logits(phi)
 
     def forward(self, phi, mask):
-        phi = torch.tanh(self.fc1(phi))
-        logits = self.fc2(phi).float().masked_fill(~mask, -torch.inf)
-        return torch.softmax(logits, dim=-1)
+        return self._policy_probs(phi, mask)
 
 
 class RMSNorm(nn.Module):
@@ -395,12 +408,17 @@ class TokenCategoricalPolicy(nn.Module):
         self.global_fc1 = nn.Linear(d_model, d_model)
         self.global_fc2 = nn.Linear(d_model, ACTION_SPACE - 37)
 
-        for layer in (self.cls_to_tile, self.tile_fc1, self.aka_fc1, self.global_fc1):
+        # 4顺位概率分布 Critic: 由全局 [CLS] 预测本小局结束后的 [P1, P2, P3, P4]
+        self.value_fc1 = nn.Linear(d_model, d_model)
+        self.value_fc2 = nn.Linear(d_model, 4)
+
+        for layer in (self.cls_to_tile, self.tile_fc1, self.aka_fc1, self.global_fc1, self.value_fc1):
             orthogonal_init(layer, gain=1.0)
         for out_layer in (self.tile_fc2, self.aka_fc2, self.global_fc2):
             orthogonal_init(out_layer, gain=0.01)
+        orthogonal_init(self.value_fc2, gain=0.1)
 
-    def forward(self, phi: Tensor, mask: Tensor) -> Tensor:
+    def _policy_probs(self, phi: Tensor, mask: Tensor) -> Tensor:
         cls_tok = phi[:, 0, :]
         tile_toks = phi[:, 1:, :] + self.cls_to_tile(cls_tok).unsqueeze(1)
 
@@ -412,6 +430,24 @@ class TokenCategoricalPolicy(nn.Module):
         logits = torch.cat((tile_logits, aka_logits, global_logits), dim=-1).float()
         logits = logits.masked_fill(~mask, -torch.inf)
         return torch.softmax(logits, dim=-1)
+
+    def predict_rank_logits(self, phi: Tensor) -> Tensor:
+        cls_tok = phi[:, 0, :]
+        return self.value_fc2(F.silu(self.value_fc1(cls_tok))).float()
+
+    def forward_with_value(self, phi: Tensor, mask: Tensor) -> Tuple[Tensor, Tensor]:
+        return self._policy_probs(phi, mask), self.predict_rank_logits(phi)
+
+    def forward(self, phi: Tensor, mask: Tensor) -> Tensor:
+        return self._policy_probs(phi, mask)
+
+
+def load_policy_state_compat(policy_module: nn.Module, state_dict: Dict[str, Any]) -> None:
+    """兼容加载旧版无 value_fc1/value_fc2 的 policy_net 权重，同时严格校验策略主干键名。"""
+    missing, unexpected = policy_module.load_state_dict(state_dict, strict=False)
+    bad_missing = [k for k in missing if not k.startswith('value_fc')]
+    if bad_missing or unexpected:
+        raise RuntimeError(f'Policy state_dict mismatch: missing={bad_missing}, unexpected={unexpected}')
 
 
 def build_model(cfg: Dict[str, Any], is_oracle: bool = False) -> Tuple[nn.Module, nn.Module]:

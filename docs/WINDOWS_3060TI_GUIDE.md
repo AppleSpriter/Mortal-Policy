@@ -44,11 +44,11 @@ python .\scripts\smoke_test.py --arch resnet --bench-target
 仓库已内置 [scripts/download_tenhou_mjai.py](../scripts/download_tenhou_mjai.py)，可直接拉取天凤凤凰桌（四鳳南喰赤）牌谱、转成 MJAI `.json.gz`、通过 `libriichi` 逐局校验，并自动按 95% / 5% 分到 `mortal\work\dataset\train\` 和 `mortal\work\dataset\val\`：
 
 ```powershell
-# 先下 50 场测试闭环（自动校验并分好 train / val）
-python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --limit 50
+# 先下 50 场测试闭环，同时导出八段+ 且 R>=2100 的高水平避四玩家名单
+python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --export-players .\mortal\work\elite_players.txt --limit 50
 
-# 拉取近 7 日全部四凤南喰赤牌谱（支持断点续传，自动跳过已有）
-python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --limit 0
+# 拉取近 7 日全部四凤南喰赤牌谱（支持断点续传；想只模仿九段+顶流可加 --min-dan 18 --min-rate 2150）
+python .\scripts\download_tenhou_mjai.py --out-dir .\mortal\work\dataset --export-players .\mortal\work\elite_players.txt --limit 0
 ```
 
 如需大批量训练（10 万+ 场），可前往 [天凤過去ログ](https://tenhou.net/sc/raw/) 下载历年索引包解压到某目录（如 `D:\tenhou_2025`），再用 `--index-dir` 批量拉取转换：

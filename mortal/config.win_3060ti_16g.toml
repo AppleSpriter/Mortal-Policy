@@ -20,6 +20,8 @@ enable_cudnn_benchmark = true
 enable_amp = true
 # Windows 上 torch.compile(Triton) 兼容性差，保持 false
 enable_compile = false
+# All-Last (南四局) 规则防自杀和牌保护：避免和完小牌仍锁定4位
+enable_rule_based_agari_guard = true
 
 # 128 * 4 = 512 等效 batch，单步激活显存压在 ~0.3 GB（b16c256）
 batch_size = 128
@@ -52,9 +54,11 @@ reserve_ratio = 0.0
 # Windows 下 multiprocessing 为 spawn，num_workers = 0 可避免多进程复制 2GB+ 内存，
 # 且 Rust GameplayLoader 本身已用 rayon 多线程并行解析
 num_workers = 0
-player_names_files = []
+# 可选：只模仿高段避四玩家（运行 download_tenhou_mjai.py 时加 --export-players mortal/work/elite_players.txt 生成；文件不存在时自动跳过过滤）
+player_names_files = ['./work/elite_players.txt']
 num_epochs = 1
-enable_augmentation = false
+# 开启万/筒花色对称数据增强（免费 2x 有效离线样本）
+enable_augmentation = true
 augmented_first = false
 
 # 3060 Ti 推荐架构：hybrid_transformer（分花色局部卷积 + 34-Token Transformer + 牌位解耦动作头，约 7.7M 参数）
@@ -68,16 +72,33 @@ num_heads = 8
 dropout = 0.0
 
 [env]
-pts = [6.0, 4.0, 2.0, 0.0]
+# 强避四（ラス回避）悬崖奖励：相邻落差比 (1->2):(2->3):(3->4) = 2.5 : 5.0 : 20.0 = 1 : 2 : 8
+# 压缩争一诱惑（领先/二位时稳健控场过庄），大幅重罚掉四位
+pts = [7.5, 5.0, 0.0, -20.0]
+eval_pts = [75.0, 50.0, 0.0, -200.0]
 
-# 注意：超参为合理起始值，建议观察 TensorBoard 中的 loss / entropy / important_ratio 微调
+# 强避四策略优化参数（含 4顺位分布 Critic、非对称损失厌恶、恶手排斥与在线 KL 锚点）
 [policy]
-# awr_beta <= 0 时自动退化为纯 Behavior Cloning（BC）；> 0 时为 AWR（推荐先 BC 1 epoch 或直接 awr_beta = 1.0~2.0）
+# awr_beta <= 0 时退化为纯 BC；> 0 时为风险厌恶 AWR
 awr_beta = 1.0
-awr_clip = 20.0
+# 严控正优势上限（4.0 而非 20/100），抑制侥幸高打点赌博手主导梯度
+awr_clip = 4.0
+# 非对称下尾厌恶：掉分局负收益放大 1.5 倍 + 四位概率每升高 10% 额外扣 0.4 分
+downside_mult = 1.5
+rank4_risk_penalty = 4.0
+# 4顺位概率分布 Critic 损失权重与步级优势融合比例（解决烂牌正确弃和被误罚）
+value_coef = 0.5
+critic_mix = 0.6
+critic_warmup_steps = 500
+# 离线阶段对显著增加掉四风险的非强制败招主动做 Unlikelihood 概率压制
+unlikelihood_weight = 0.15
+unlikelihood_threshold = -1.2
+# 在线 PPO 阶段参数：熵正则 + 离线高段策略 KL 锚点（防自博弈漂移丢失防守纪律）
 entropy_weight = 1e-3
 clip_ratio = 0.2
 dual_clip = 3.0
+ref_kl_weight = 0.008
+ref_state_file = './work/baseline.pth'
 
 [optim]
 eps = 1e-8
@@ -96,6 +117,11 @@ device = 'cuda:0'
 enable_amp = true
 enable_compile = false
 state_file = './work/baseline.pth'
+# 动态历史冠军对手池：每当刷新 best.pth 自动归档并晋升 baseline，采样时 35% 概率抽历史对手防刷单一弱点
+pool_dir = './work/pool'
+pool_prob = 0.35
+max_pool_size = 6
+auto_promote_baseline = true
 
 [baseline.test]
 device = 'cuda:0'

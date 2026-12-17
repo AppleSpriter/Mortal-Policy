@@ -4,9 +4,10 @@ import numpy as np
 import torch
 import secrets
 import os
-from model import build_model
+from model import build_model, load_policy_state_compat
 from engine import MortalEngine
 from libriichi.arena import OneVsThree
+from common import get_eval_pts
 from config import config
 
 def main():
@@ -33,7 +34,7 @@ def main():
         mortal.eval()
         dqn.eval()
         mortal.load_state_dict(state['mortal'])
-        dqn.load_state_dict(state.get('policy_net', state.get('current_dqn')))
+        load_policy_state_compat(dqn, state.get('policy_net', state.get('current_dqn')))
         if cfg['champion']['enable_compile']:
             mortal.compile()
             dqn.compile()
@@ -92,9 +93,11 @@ def main():
                 seed_count = seeds_per_iter,
             )
         rankings = np.array(rankings)
+        eval_pts = np.array(get_eval_pts(config), dtype=np.float64)
         avg_rank = rankings @ np.arange(1, 5) / rankings.sum()
-        avg_pt = rankings @ np.array([90, 45, 0, -135]) / rankings.sum()
-        print(f'challenger rankings: {rankings} ({avg_rank}, {avg_pt}pt)')
+        avg_pt = rankings @ eval_pts / rankings.sum()
+        r4_rate = rankings[3] / rankings.sum()
+        print(f'challenger rankings: {rankings} (avg_rank={avg_rank:.4f}, 4th={r4_rate:.2%}, {avg_pt:.2f}pt)')
 
 if __name__ == '__main__':
     try:

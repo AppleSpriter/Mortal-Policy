@@ -5,7 +5,7 @@ import sys
 import json
 import torch
 from datetime import datetime, timezone
-from model import build_model, GRP
+from model import build_model, load_policy_state_compat, GRP
 from engine import MortalEngine
 from common import filtered_trimmed_lines
 from libriichi.mjai import Bot
@@ -46,7 +46,7 @@ def main():
     policy_state = state.get('policy_net', state.get('current_dqn'))
     if policy_state is None:
         raise KeyError("Checkpoint missing 'policy_net' (and fallback 'current_dqn') key")
-    dqn.load_state_dict(policy_state)
+    load_policy_state_compat(dqn, policy_state)
 
     engine = MortalEngine(
         mortal,

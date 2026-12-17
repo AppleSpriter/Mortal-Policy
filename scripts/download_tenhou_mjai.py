@@ -154,6 +154,28 @@ def decode_tenhou_meld(who: int, m: int, has_aka: bool) -> Dict:
     }
 
 
+def extract_elite_players_from_xml(xml_text: str, min_dan: int = 17, min_rate: float = 2100.0) -> List[str]:
+    """从天凤 XML 的首条 <UN> 标签提取满足段位与 R 值门槛的高水平玩家名（16=七段, 17=八段, 18=九段, 19=十段, 20=天凤位）。"""
+    root = ET.fromstring(xml_text)
+    for elem in root:
+        if elem.tag == 'UN' and 'dan' in elem.attrib:
+            attr = elem.attrib
+            names = [urllib.parse.unquote(attr.get(f'n{i}', '')) for i in range(4)]
+            try:
+                dans = [int(x) for x in attr.get('dan', '').split(',') if x]
+                rates = [float(x) for x in attr.get('rate', '').split(',') if x]
+            except ValueError:
+                return []
+            if len(dans) < 4 or len(rates) < 4:
+                return []
+            elites = []
+            for i in range(4):
+                if names[i] and names[i] != 'NoName' and dans[i] >= min_dan and rates[i] >= min_rate:
+                    elites.append(names[i])
+            return elites
+    return []
+
+
 def convert_tenhou_xml_to_mjai(
     xml_text: str,
     require_hanchan: bool = True,
@@ -473,6 +495,9 @@ def main():
     parser.add_argument('--index-dir', default='', help='可选：从本地历年天凤索引目录读取 scc*.html.gz / *.txt')
     parser.add_argument('--xml-dir', default='', help='可选：直接转换本地已有的 .xml 牌谱目录（不走网络）')
     parser.add_argument('--keep-xml-dir', default='', help='可选：同时保留下载的原始 XML 到指定目录')
+    parser.add_argument('--export-players', default='', help='可选：导出高段避四玩家名单文件路径（如 mortal/work/elite_players.txt）')
+    parser.add_argument('--min-dan', type=int, default=17, help='导出高段玩家最低段位编码（16=七段, 17=八段, 18=九段, 19=十段, 20=天凤位；默认 17）')
+    parser.add_argument('--min-rate', type=float, default=2100.0, help='导出高段玩家最低 R 值（默认 2100.0）')
     parser.add_argument('--no-validate', action='store_true', help='跳过 libriichi 严格校验')
     args = parser.parse_args()
 
@@ -517,9 +542,15 @@ def main():
     skip_count = 0
     err_count = 0
     split_counts = {'train': 0, 'val': 0}
+    elite_players_set = set()
+    if args.export_players and os.path.exists(args.export_players):
+        with open(args.export_players, 'r', encoding='utf-8') as f:
+            for line in f:
+                if s := line.strip():
+                    elite_players_set.add(s)
     lock = threading.Lock()
 
-    def process_one(item: Tuple[str, Optional[str]]) -> Tuple[str, str, Optional[str]]:
+    def process_one(item: Tuple[str, Optional[str]]) -> Tuple[str, str, Optional[str], List[str]]:
         lid, local_xml = item
         try:
             if local_xml is not None:
@@ -538,27 +569,30 @@ def main():
 
             mjai_text = convert_tenhou_xml_to_mjai(xml_text)
             validate_mjai_with_libriichi(mjai_text, validator)
+            elites = extract_elite_players_from_xml(xml_text, args.min_dan, args.min_rate) if args.export_players else []
 
             split = choose_split(lid, args.val_ratio)
             # 按年月分目录存放（如 202612），避免单目录文件过多影响 Windows 文件系统性能
             ym = lid[:6] if len(lid) >= 6 and lid[:6].isdigit() else 'misc'
             dst = os.path.join(args.out_dir, split, ym, f'{lid}.json.gz')
             save_gz_atomic(mjai_text, dst)
-            return ('ok', split, None)
+            return ('ok', split, None, elites)
         except ValueError as err:
-            return ('skip', lid, str(err))
+            return ('skip', lid, str(err), [])
         except Exception as err:
-            return ('err', lid, str(err))
+            return ('err', lid, str(err), [])
 
     pbar = tqdm(total=len(tasks), unit='game', ascii=True) if tqdm is not None else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = [pool.submit(process_one, t) for t in tasks]
         for fut in concurrent.futures.as_completed(futures):
-            status, info, msg = fut.result()
+            status, info, msg, elites = fut.result()
             with lock:
                 if status == 'ok':
                     ok_count += 1
                     split_counts[info] += 1
+                    if elites:
+                        elite_players_set.update(elites)
                 elif status == 'skip':
                     skip_count += 1
                 else:
@@ -570,6 +604,15 @@ def main():
                 pbar.set_postfix(ok=ok_count, skip=skip_count, err=err_count)
     if pbar is not None:
         pbar.close()
+
+    if args.export_players and elite_players_set:
+        os.makedirs(os.path.dirname(os.path.abspath(args.export_players)), exist_ok=True)
+        tmp_p = args.export_players + '.tmp'
+        with open(tmp_p, 'w', encoding='utf-8') as f:
+            for name in sorted(elite_players_set):
+                f.write(name + '\n')
+        os.replace(tmp_p, args.export_players)
+        print(f'已导出高段避四玩家名单: {len(elite_players_set)} 人 -> {args.export_players}')
 
     print(
         f'完成！成功: {ok_count} (train={split_counts["train"]}, val={split_counts["val"]}) '

@@ -121,3 +121,18 @@ def atomic_torch_save(obj, filepath: str):
     tmp_path = f'{filepath}.tmp'
     torch.save(obj, tmp_path)
     os.replace(tmp_path, filepath)
+
+
+def get_eval_pts(cfg: Dict[str, Any]) -> List[float]:
+    env_cfg = cfg.get('env', {})
+    if 'eval_pts' in env_cfg:
+        return [float(x) for x in env_cfg['eval_pts']]
+    pts = [float(x) for x in env_cfg.get('pts', [90.0, 45.0, 0.0, -135.0])]
+    scale = 10.0 if max(abs(x) for x in pts) <= 30.0 else 1.0
+    return [x * scale for x in pts]
+
+
+def calc_stat_avg_pt(stat, eval_pts: Sequence[float]) -> float:
+    games = max(1, int(stat.game))
+    counts = (stat.rank_1, stat.rank_2, stat.rank_3, stat.rank_4)
+    return float(sum(c * w for c, w in zip(counts, eval_pts)) / games)

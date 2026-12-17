@@ -7,9 +7,9 @@ import numpy as np
 import time
 import gc
 from os import path
-from model import build_model
+from model import build_model, load_policy_state_compat
 from player import TrainPlayer
-from common import send_msg, recv_msg
+from common import send_msg, recv_msg, get_eval_pts
 from config import config
 
 def main():
@@ -25,7 +25,7 @@ def main():
     train_player = TrainPlayer()
     param_version = -1
 
-    pts = np.array([90, 45, 0, -135])
+    pts = np.array(get_eval_pts(config), dtype=np.float64)
     history_window = config['online']['history_window']
     history = []
 
@@ -44,7 +44,7 @@ def main():
                     break
                 time.sleep(3)
         mortal.load_state_dict(rsp['mortal'])
-        dqn.load_state_dict(rsp['dqn'])
+        load_policy_state_compat(dqn, rsp['dqn'])
         logging.info('param has been updated')
 
         rankings, file_list = train_player.train_play(mortal, dqn, device)
